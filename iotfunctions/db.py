@@ -472,8 +472,8 @@ class Database(object):
     def get_precision_fractional_seconds(self):
 
         if self.db_type == 'db2':
-            sql_statement = f'SELECT CAST(TIMESTAMP(\'1970-01-01-00.00.00.123456789\') AS CHAR(31)) ' \
-                            f'FROM "IOTANALYTICS"."KPI_FUNCTION"'
+            sql_statement = 'VALUES CAST(TIMESTAMP(\'1970-01-01-00.00.00.123456789\') AS CHAR(31))'
+
             logger.debug(f"Sql statement to determine the precision of fractional seconds for timestamps in DB2: "
                          f"{sql_statement}")
 
