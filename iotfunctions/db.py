@@ -1110,6 +1110,8 @@ class Database(object):
         self.url['devices', 'POST'] = '/'.join([core_url, 'v2', 'deviceTypes', object_name, object_type])
         self.url[('deviceTypesSearch', 'POST')] = '/'.join([core_url, 'v2', 'core', 'deviceTypes', 'search'])
 
+        self.url[('devicesSearch', 'POST')] = '/'.join([core_url, 'v2', 'devices', 'search'])
+        
         self.url['alerts', 'POST'] = '/'.join(
             [core_url, 'v2', 'core', 'internal', 'alert'])
         self.url['alerts', 'PUT'] = '/'.join(
