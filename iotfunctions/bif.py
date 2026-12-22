@@ -4287,50 +4287,6 @@ class RandomDiscreteNumeric(BaseTransformer):
         return (inputs, outputs)
 
 
-class SaveCosDataFrame(BaseTransformer):
-    """
-    Serialize dataframe to COS
-    """
-
-    def __init__(self, filename=None, columns=None, output_item=None):
-
-        super().__init__()
-        if filename is None:
-            self.filename = 'job_output_df'
-        else:
-            self.filename = filename
-
-        self.columns = columns
-
-        if output_item is None:
-            self.output_item = 'save_df_result'
-        else:
-            self.output_item = output_item
-
-    def execute(self, df):
-
-        if self.columns is not None:
-            sf = df[self.columns]
-        else:
-            sf = df
-        db = self.get_db()
-        bucket = self.get_bucket_name()
-        db.cos_save(persisted_object=sf, filename=self.filename, bucket=bucket, binary=True)
-        df[self.output_item] = True
-        return df
-
-    @classmethod
-    def build_ui(cls):
-        # define arguments that behave as function inputs
-        inputs = []
-        inputs.append(UISingle(name='filename', datatype=str))
-        inputs.append(UIMultiItem(name='columns'))
-        # define arguments that behave as function outputs
-        outputs = []
-        outputs.append(UIFunctionOutSingle(name='output_item', datatype=str, description='Result of save operation'))
-
-        return (inputs, outputs)
-
 
 class SCDLookup(BaseSCDLookup):
     """
@@ -4615,7 +4571,6 @@ IoTEntityFilter = EntityFilter
 IoTIfThenElse = IfThenElse
 IoTPackageInfo = PackageInfo
 IoTRaiseError = RaiseError
-IoTSaveCosDataFrame = SaveCosDataFrame
 IoTSleep = Sleep
 IoTTraceConstants = TraceConstants
 
@@ -4736,69 +4691,6 @@ class IoTCalcSettings(BaseMetadataProvider):
         return (inputs, outputs)
 
 
-class IoTCosFunction(BaseTransformer):
-    """
-    Execute a serialized function retrieved from cloud object storage.
-    Function returns a single output.
-
-    Function is replaced by PythonFunction
-
-    """
-
-    is_deprecated = True
-
-    def __init__(self, function_name, input_items, output_item=None, parameters=None):
-
-        warnings.warn('IoTCosFunction is deprecated. Use PythonFunction.', DeprecationWarning)
-
-        # the function name may be passed as a function object or function name (string)
-        # if a string is provided, it is assumed that the function object has already been serialized to COS
-        # if a function onbject is supplied, it will be serialized to cos
-        self.input_items = input_items
-        if output_item is None:
-            self.output_item = 'output_item'
-        else:
-            self.output_item = output_item
-        super().__init__()
-        # get the cos bucket
-        # if function object, serialize and get name
-        self.function_name = function_name
-        # The function called during execution accepts a single dictionary as input
-        # add all instance variables to the parameters dict in case the function needs them
-        if parameters is None:
-            parameters = {}
-        parameters = {**parameters, **self.__dict__}
-        self.parameters = parameters
-
-    def execute(self, df):
-        db = self.get_db()
-        bucket = self.get_bucket_name()
-        # first test execution could include a fnction object
-        # serialize it
-        if callable(self.function_name):
-            db.cos_save(persisted_object=self.function_name, filename=self.function_name.__name__, bucket=bucket,
-                        binary=True)
-            self.function_name = self.function_name.__name__
-        # retrieve
-        function = db.cos_load(filename=self.function_name, bucket=bucket, binary=True)
-        # execute
-        df = df.copy()
-        rf = function(df, self.parameters)
-        # rf will contain the orginal columns along with a single new output column.
-        return rf
-
-    @classmethod
-    def build_ui(cls):
-        # define arguments that behave as function inputs
-        inputs = []
-        inputs.append(UIMultiItem('input_items'))
-        inputs.append(UISingle(name='function_name', datatype=float,
-                               description='Name of function object. Function object must be serialized to COS before you can use it'))
-        inputs.append(UISingle(name='parameters', datatype=dict, required=False,
-                               description='Parameters required by the function are provides as json.'))
-        # define arguments that behave as function outputs
-        outputs = []
-        outputs.append(UIFunctionOutSingle('output_item'))
 
 
 # All of below functions are moved from calc.py file in Analytics Service.

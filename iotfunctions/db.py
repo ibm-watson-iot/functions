@@ -40,8 +40,7 @@ import iotfunctions
 from . import dbtables
 from . import metadata as md
 from . import pipeline as pp
-from .enginelog import EngineLogging
-from .util import CosClient, resample, reset_df_index, log_data_frame
+from .util import resample, reset_df_index, log_data_frame
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 logger = logging.getLogger(__name__)
@@ -411,17 +410,7 @@ class Database(object):
                 self.http = urllib3.PoolManager(timeout=urllib3.Timeout(connect=10, read=60), cert_reqs='CERT_REQUIRED',
                                                 ca_certs=certifi.where())
 
-        try:
-            self.cos_client = CosClient(self.credentials)
-        except KeyError:
-            msg = 'Unable to setup a cos client due to missing credentials. COS writes disabled'
-            logger.warning(msg)
-            self.cos_client = None
-        else:
-            msg = 'created a CosClient object'
-            logger.debug(msg)
 
-        EngineLogging.set_cos_client(self.cos_client)
 
         # Define any dialect specific configuration
         sqlalchemy_dialect_kwargs = {}
@@ -673,39 +662,8 @@ class Database(object):
 
         return (start_ts, end_ts)
 
-    def cos_load(self, filename, bucket=None, binary=False):
-        if bucket is None:
-            bucket = self.credentials['config']['bos_runtime_bucket']
-        if self.cos_client is not None:
-            obj = self.cos_client.cos_get(key=filename, bucket=bucket, binary=binary)
-        else:
-            obj = None
-        if obj is None:
-            logger.error('Not able to GET %s from COS bucket %s' % (filename, bucket))
-        return obj
 
-    def cos_save(self, persisted_object, filename, bucket=None, binary=False, serialize=True):
-        if bucket is None:
-            bucket = self.credentials['config']['bos_runtime_bucket']
-        if self.cos_client is not None:
-            ret = self.cos_client.cos_put(key=filename, payload=persisted_object, bucket=bucket, binary=binary,
-                                          serialize=serialize)
-        else:
-            ret = None
-        if ret is None:
-            logger.debug('Not able to PUT %s to COS bucket %s', filename, bucket)
-        return ret
 
-    def cos_delete(self, filename, bucket=None):
-        if bucket is None:
-            bucket = self.credentials['config']['bos_runtime_bucket']
-        if self.cos_client is not None:
-            ret = self.cos_client.cos_delete(key=filename, bucket=bucket)
-        else:
-            ret = None
-        if ret is None:
-            logger.debug('Not able to DELETE %s to COS bucket %s', (filename, bucket))
-        return ret
 
     def commit(self):
         """
@@ -723,20 +681,6 @@ class Database(object):
 
         self.metadata.create_all(bind=self.engine, tables=tables, checkfirst=checkfirst)
 
-    def cos_create_bucket(self, bucket=None):
-        """
-        Create a bucket in cloud object storage
-        """
-
-        if bucket is None:
-            logger.debug('Not able to CREATE the bucket. A name should be provided.')
-        if self.cos_client is not None:
-            ret = self.cos_client.cos_put(key=None, payload=None, bucket=bucket)
-        else:
-            ret = None
-        if ret is None:
-            logger.debug('Not able to CREATE the bucket %s.' % bucket)
-        return ret
 
     def delete_data(self, table_name, schema=None, timestamp=None, older_than_days=None):
         """
@@ -1302,8 +1246,6 @@ class Database(object):
         exec(function_code)
 
         fn = locals()[function_name]
-        if filename is not None and bucket is not None:
-            self.cos_save(fn, filename=filename, bucket=bucket, binary=True, serialize=True)
 
         return fn
 
