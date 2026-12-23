@@ -14,6 +14,7 @@ The Built In Functions module contains preinstalled functions
 
 import bisect
 import datetime as dt
+import json
 import logging
 import re
 import time
@@ -2469,23 +2470,27 @@ class NoDataAlert(BaseEvent):
         return df, cooldown_until, gaps_detected, first_alert_in_this_run
 
     def _get_device_registration_time(self, device_id):
-        """Get device registration time from DEVICE_LIST"""
+        """Get device registration time (createdTs) from the core devices search API"""
         try:
-            logger.info(f"Quering DB to get device registration time, device_id = {device_id}")
-            query, table = self.dms.db.query( 'DEVICE_LIST',  'IOTANALYTICS', column_names=['CREATED_TS'] )
+            logger.info(f"Calling core API to get device registration time, device_id = {device_id}")
+            payload = {'search': str(device_id), 'filter': {'deviceTypeName': self.dms.entity_type}}
+            response = self.dms.db.http_request(object_type='devicesSearch', object_name=None, request='POST',
+                                                payload=payload, raise_error=True)
+            devices = json.loads(response)
 
-            query = query.filter( self.dms.db.get_column_object(table, 'ENTITY_ID') == device_id,
-                self.dms.db.get_column_object(table, 'ENTITY_TYPE_ID') == self.dms.entity_type_id)
-
-            result = self.dms.db.read_sql_query(query.statement)
-
-            if result is not None and not result.empty:
-                created_ts = result['created_ts'].iloc[0]
-                if pd.notna(created_ts):
-                    return pd.Timestamp(created_ts)
+            # search may return partial matches, pick the exact device
+            for device in devices or []:
+                dimensions = device.get('dimensions') or {}
+                if str(dimensions.get('deviceid', device.get('name'))) != str(device_id):
+                    continue
+                created_ts = device.get('createdTs')
+                if created_ts is not None:
+                    # DB timestamps are timezone naive UTC
+                    return pd.to_datetime(created_ts, utc=True).tz_localize(None)
+            logger.warning(f"Device {device_id}: createdTs not found in core API response")
             return None
         except Exception as e:
-            logger.error(f"Error querying DEVICE_LIST for {device_id}: {str(e)}")
+            logger.error(f"Error calling core API for device registration time of {device_id}: {str(e)}")
             return None
 
     def _get_resource_registration_time(self, device_id):
