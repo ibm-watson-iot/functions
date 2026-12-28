@@ -1110,7 +1110,9 @@ class Database(object):
         self.url['devices', 'POST'] = '/'.join([core_url, 'v2', 'deviceTypes', object_name, object_type])
         self.url[('deviceTypesSearch', 'POST')] = '/'.join([core_url, 'v2', 'core', 'deviceTypes', 'search'])
 
-        self.url[('devicesSearch', 'POST')] = '/'.join([core_url, 'v2', 'devices', 'search'])
+        # object_name is the device type UUID, object_name_2 the query string, e.g. 'deviceIds=Device1&page=0&limit=100'
+        self.url[('devices', 'GET')] = '/'.join([core_url, 'v2', 'core', 'deviceTypes', object_name, 'devices']) + (
+            '?' + object_name_2 if object_name_2 else '')
         
         self.url['alerts', 'POST'] = '/'.join(
             [core_url, 'v2', 'core', 'internal', 'alert'])

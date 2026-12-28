@@ -15,6 +15,7 @@ The Built In Functions module contains preinstalled functions
 import bisect
 import datetime as dt
 import json
+from urllib.parse import urlencode
 import logging
 import re
 import time
@@ -1728,19 +1729,24 @@ class NoDataAlert(BaseEvent):
 
         return df, cooldown_until, gaps_detected, first_alert_in_this_run
 
+    @staticmethod
+    def _as_device_list(parsed):
+        """Core API list responses may be a bare list or wrapped, e.g. {"results": [...], "totalCount": n}"""
+        if isinstance(parsed, dict):
+            wrapped = next((v for v in parsed.values() if isinstance(v, list)), None)
+            return wrapped if wrapped is not None else [parsed]
+        return parsed or []
+
     def _get_device_registration_time(self, device_id):
-        """Get device registration time (createdTs) from the core devices search API"""
+        """Get device registration time (createdTs) from the core device type's devices API"""
         try:
             logger.info(f"Calling core API to get device registration time, device_id = {device_id}")
-            payload = {'search': str(device_id), 'filter': {'deviceTypeName': self.dms.entity_type}}
-            response = self.dms.db.http_request(object_type='devicesSearch', object_name=None, request='POST',
-                                                payload=payload, raise_error=True)
-            devices = json.loads(response)
+            query_string = urlencode({'deviceIds': device_id, 'page': 0, 'limit': 100})
+            response = self.dms.db.http_request(object_type='devices', object_name=self.dms.entity_type_uu_id,
+                                                request='GET', object_name_2=query_string, raise_error=True)
 
-            # search may return partial matches, pick the exact device
-            for device in devices or []:
-                dimensions = device.get('dimensions') or {}
-                if str(dimensions.get('deviceid', device.get('name'))) != str(device_id):
+            for device in self._as_device_list(json.loads(response)):
+                if not isinstance(device, dict) or str(device.get('name')) != str(device_id):
                     continue
                 created_ts = device.get('createdTs')
                 if created_ts is not None:
