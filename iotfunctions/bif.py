@@ -14,6 +14,8 @@ The Built In Functions module contains preinstalled functions
 
 import bisect
 import datetime as dt
+import json
+from urllib.parse import urlencode
 import logging
 import re
 import time
@@ -2468,24 +2470,33 @@ class NoDataAlert(BaseEvent):
 
         return df, cooldown_until, gaps_detected, first_alert_in_this_run
 
+    @staticmethod
+    def _as_device_list(parsed):
+        """Core API list responses may be a bare list or wrapped, e.g. {"results": [...], "totalCount": n}"""
+        if isinstance(parsed, dict):
+            wrapped = next((v for v in parsed.values() if isinstance(v, list)), None)
+            return wrapped if wrapped is not None else [parsed]
+        return parsed or []
+
     def _get_device_registration_time(self, device_id):
-        """Get device registration time from DEVICE_LIST"""
+        """Get device registration time (createdTs) from the core device type's devices API"""
         try:
-            logger.info(f"Quering DB to get device registration time, device_id = {device_id}")
-            query, table = self.dms.db.query( 'DEVICE_LIST',  'IOTANALYTICS', column_names=['CREATED_TS'] )
+            logger.info(f"Calling core API to get device registration time, device_id = {device_id}")
+            query_string = urlencode({'deviceIds': device_id, 'page': 0, 'limit': 100})
+            response = self.dms.db.http_request(object_type='devices', object_name=self.dms.entity_type_uu_id,
+                                                request='GET', object_name_2=query_string, raise_error=True)
 
-            query = query.filter( self.dms.db.get_column_object(table, 'ENTITY_ID') == device_id,
-                self.dms.db.get_column_object(table, 'ENTITY_TYPE_ID') == self.dms.entity_type_id)
-
-            result = self.dms.db.read_sql_query(query.statement)
-
-            if result is not None and not result.empty:
-                created_ts = result['created_ts'].iloc[0]
-                if pd.notna(created_ts):
-                    return pd.Timestamp(created_ts)
+            for device in self._as_device_list(json.loads(response)):
+                if not isinstance(device, dict) or str(device.get('name')) != str(device_id):
+                    continue
+                created_ts = device.get('createdTs')
+                if created_ts is not None:
+                    # DB timestamps are timezone naive UTC
+                    return pd.to_datetime(created_ts, utc=True).tz_localize(None)
+            logger.warning(f"Device {device_id}: createdTs not found in core API response")
             return None
         except Exception as e:
-            logger.error(f"Error querying DEVICE_LIST for {device_id}: {str(e)}")
+            logger.error(f"Error calling core API for device registration time of {device_id}: {str(e)}")
             return None
 
     def _get_resource_registration_time(self, device_id):
