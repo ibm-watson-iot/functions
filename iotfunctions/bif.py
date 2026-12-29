@@ -819,6 +819,747 @@ class AlertExpressionWithFilter(BaseEvent):
         return (inputs, outputs)
 
 
+def _create_timedelta(value, unit_str):
+    """Create timedelta from value and unit string."""
+    unit = unit_str.lower() if unit_str else 'minutes'
+    return dt.timedelta(**{unit: value})
+
+
+class AlertByAtMostCount(BaseEvent):
+    """
+    Fire an alert when the condition has been true at most max_occurrences times within the time window.
+    Supports sliding and tumbling windows, plus an optional cooldown between consecutive alerts.
+    """
+
+    def __init__(self, expression, max_occurrences, time_window, window_type, window_time_unit, alert_name,cooldown=0, cooldown_time_unit=None, **kwargs):
+        self.expression = expression
+        self.max_occurrences = max_occurrences
+        self.time_window = time_window
+        self.window_type = window_type
+        self.window_time_unit = window_time_unit
+        self.cooldown = cooldown
+        self.cooldown_time_unit = cooldown_time_unit
+        if self.window_type == '':
+            self.window_type = 'Sliding'
+        self.T = _create_timedelta(self.time_window, self.window_time_unit)
+        self.cool_down_period = _create_timedelta(self.cooldown, self.cooldown_time_unit)
+        self.alert_name = alert_name
+        self.cache = None
+        super().__init__()
+
+    def execute(self, df):
+        """
+        Evaluate every row and fire an alert where the count of true-condition
+        rows within the COMPLETED window is <= max_occurrences (at-most semantics).
+
+        A window is only evaluated once it is complete (mature):
+
+        Sliding window:
+          Only fire at ts if ts >= first_data_ts + T.  At that point the window
+          (ts-T, ts] is full — at least T worth of data preceded it.
+          Firing on a partial window is incorrect: with max_occ=3 and 5 breaches
+          arriving in the first 5 min, the alert must NOT fire at t=0 just because
+          only 1 row is in the window at that moment.
+
+        Tumbling window:
+          Only fire once the window closes, i.e. at the first row that belongs to
+          the NEXT tumbling window (ts >= prev_window_end).  The count of the
+          just-closed window is evaluated and alert fires if count <= max_occurrences.
+
+        breach_timestamps in the cache carries over the true-condition timestamps
+        from the previous cycle that still fall inside the window.
+        """
+        self.cache = dbtables.DBDataCache(self.dms.tenant_id, self.dms.entity_type_id, self.dms.schema,
+                                          self.dms.db_connection,
+                                          self.dms.db_type)
+        df = df.copy()
+        df[self.alert_name] = None
+        cond = eval(self.expression)
+        logger.debug(f'Condition found: {cond}')
+        kpi_function_id = self.dms.data_items.get(self.alert_name).get('kpiFunctionDto').get(
+            'kpiFunctionId')
+        if not kpi_function_id:
+            raise ValueError(f'No KPI_FUNCTION_ID found for alert {self.alert_name}. Cannot persist alert state.')
+        if not self.dms.running_with_backtrack:
+            self.cache.delete_backtrack_cache(kpi_function_id)
+        cache_data = self.cache.retrieve_alert_cache(kpi_function_id, self.dms.running_with_backtrack)
+        cache_df = cache_data.copy() if cache_data is not None else pd.DataFrame(
+            columns=pd.Index(['last_condition_state', 'breach_timestamps', 'cooldown_until', 'first_alert_time',
+                              'last_ts_had_alert', 'prev_window_end', 'earliest_data_ts']))
+        # Normalize breach_timestamps to lists to avoid mixed ndarray/list types in PyArrow
+        if cache_data is not None and 'breach_timestamps' in cache_df.columns:
+            cache_df['breach_timestamps'] = cache_df['breach_timestamps'].apply(
+                lambda x: x.tolist() if isinstance(x, np.ndarray) else (list(x) if x is not None else [])
+            )
+        # Detect if this is the first cycle of a backtrack run
+        is_first_cycle = False
+        if hasattr(self.dms, 'cycle_id') and self.dms.cycle_id is not None and self.dms.running_with_backtrack:
+            is_first_cycle = (self.dms.cycle_id == 1)
+            logger.debug(f'Current cycle: {self.dms.cycle_id}, is_first_cycle: {is_first_cycle}')
+
+        freq_map = {'Minutes': 'min', '': 'min', 'Hours': 'h', 'Days': 'D'}
+
+        for entity_id in df.index.get_level_values('id').unique():
+            logger.debug(f'Processing device {entity_id}')
+            entity_cond = cond.loc[entity_id]
+            if len(entity_cond) == 0:
+                continue
+
+            # Timestamps from the current cycle where the condition is True
+            new_true_ts = entity_cond[entity_cond].index.tolist()
+
+            # State loaded from cache
+            cached_true_ts = []      # true-condition timestamps from previous cycles still in range
+            cooldown_until = None
+            first_alert_from_previous_run = None
+            last_ts_had_alert_in_previous_run = False
+            cached_prev_window_end = None   # tumbling: last window boundary from previous cycle
+            cached_earliest_data_ts = None  # sliding: earliest ts seen across all cycles
+
+            if cache_data is not None and entity_id in cache_data.index:
+                if is_first_cycle:
+                    first_alert_from_previous_run = cache_data.loc[entity_id, 'first_alert_time']
+                else:
+                    raw = cache_data.loc[entity_id, 'breach_timestamps']
+                    cached_true_ts = raw.tolist() if isinstance(raw, np.ndarray) else (list(raw) if raw is not None else [])
+                    cooldown_until = cache_data.loc[entity_id, 'cooldown_until']
+                    if not self.dms.running_with_backtrack and 'last_ts_had_alert' in cache_data.columns:
+                        last_ts_had_alert_in_previous_run = cache_data.loc[entity_id, 'last_ts_had_alert']
+                        if pd.isna(last_ts_had_alert_in_previous_run):
+                            last_ts_had_alert_in_previous_run = False
+                    if self.window_type == 'Tumbling' and 'prev_window_end' in cache_data.columns:
+                        pwe = cache_data.loc[entity_id, 'prev_window_end']
+                        cached_prev_window_end = None if pd.isna(pwe) else pwe
+                    if 'earliest_data_ts' in cache_data.columns:
+                        edt = cache_data.loc[entity_id, 'earliest_data_ts']
+                        cached_earliest_data_ts = None if pd.isna(edt) else edt
+
+            # All true-condition timestamps (cached + this cycle), sorted
+            all_true_ts = sorted(set(cached_true_ts + new_true_ts))
+
+            # In normal mode, carry forward alert from last timestamp of previous run
+            if not self.dms.running_with_backtrack and last_ts_had_alert_in_previous_run and len(entity_cond) > 0:
+                first_ts = entity_cond.index[0]
+                df.loc[(entity_id, first_ts), self.alert_name] = True
+                logger.info(
+                    f'Set first timestamp {first_ts} to alert=True for entity {entity_id} (previous run last ts had alert)')
+
+            # Backtrack first-cycle cooldown from the previous run's first alert
+            if self.dms.running_with_backtrack and is_first_cycle and pd.notna(
+                    first_alert_from_previous_run) and self.cooldown:
+                if self.window_type == 'Tumbling':
+                    freq = f'{int(self.time_window)}{freq_map.get(self.window_time_unit, "min")}'
+                    window_start = pd.Timestamp(first_alert_from_previous_run).floor(freq)
+                    window_end = window_start + self.T
+                    cooldown_until = window_end + self.cool_down_period
+                else:
+                    cooldown_until = pd.Timestamp(first_alert_from_previous_run) + self.cool_down_period
+                logger.info(
+                    f'Backtrack: Applying cooldown from previous run first alert '
+                    f'{first_alert_from_previous_run} until {cooldown_until}')
+
+            first_alert_in_this_run = None
+            last_alert_ts = None   # most recent timestamp where an alert fired
+
+            # For sliding: the window is mature once ts >= earliest_data_ts + T.
+            # earliest_data_ts is the true start of data across ALL cycles (loaded from cache).
+            # This ensures maturity works correctly even when T > cycle size.
+            current_cycle_first_ts = entity_cond.index[0]
+            if cached_earliest_data_ts is not None:
+                # Previous cycle recorded the true start — use it
+                earliest_data_ts = cached_earliest_data_ts
+            elif all_true_ts:
+                earliest_data_ts = min(all_true_ts[0], current_cycle_first_ts)
+            else:
+                earliest_data_ts = current_cycle_first_ts
+            # If the cache was populated from a previous cycle, the window is already
+            # mature from the very first row of this cycle.
+            cache_was_populated = len(cached_true_ts) > 0
+
+            # For tumbling: track the window boundary of the previous row so we know
+            # when a window closes.  Seed from cache so cross-cycle boundary detection works.
+            prev_window_end = cached_prev_window_end
+
+            # Evaluate every row (not just true-condition rows)
+            for ts in entity_cond.index:
+
+                if self.window_type == 'Sliding':
+                    # Count true-condition rows in the half-open interval (ts-T, ts]
+                    cutoff = ts - self.T
+                    window_true_count = sum(1 for t in all_true_ts if cutoff < t <= ts)
+
+                    # Window maturity guard: only evaluate once a full T has elapsed
+                    # since the first data point.  If the cache already has data from a
+                    # previous cycle the window is considered mature immediately.
+                    window_mature = cache_was_populated or (ts >= earliest_data_ts + self.T)
+
+                    logger.debug(f'ts={ts}, window_true_count={window_true_count}, max={self.max_occurrences}, mature={window_mature}')
+
+                    if not window_mature:
+                        continue
+
+                    # Check at-most condition and cooldown
+                    if window_true_count <= self.max_occurrences and (cooldown_until is None or ts > cooldown_until):
+                        logger.debug(f'ALERT fired for {self.alert_name} at {ts}')
+                        df.loc[(entity_id, ts), self.alert_name] = True
+                        last_alert_ts = ts
+
+                        if is_first_cycle and first_alert_in_this_run is None:
+                            first_alert_in_this_run = ts
+                            logger.info(f'First alert in this run detected at {ts}')
+
+                        if self.cooldown:
+                            cooldown_until = ts + self.cool_down_period
+                        else:
+                            cooldown_until = ts + self.T
+                        logger.debug(f'Sliding: cooldown_until={cooldown_until}')
+
+                else:
+                    # Tumbling window: fire at the FIRST ROW of each new window,
+                    # evaluating the count of the JUST-CLOSED previous window.
+                    freq = f'{int(self.time_window)}{freq_map.get(self.window_time_unit, "min")}'
+                    window_start = pd.Timestamp(ts).floor(freq)
+                    window_end = window_start + self.T
+
+                    if prev_window_end is None:
+                        # First row ever seen — record the boundary, nothing to evaluate yet
+                        prev_window_end = window_end
+                        logger.debug(f'ts={ts}: first tumbling window boundary set to {window_end}')
+                        continue
+
+                    if window_end <= prev_window_end:
+                        # Still inside the same tumbling window — nothing to fire yet
+                        logger.debug(f'ts={ts}: still in tumbling window ending {prev_window_end}')
+                        continue
+
+                    # The window just closed (ts has moved into the next window).
+                    # Evaluate the count for the closed window [prev_window_start, prev_window_end).
+                    closed_window_start = prev_window_end - self.T
+                    closed_window_count = sum(
+                        1 for t in all_true_ts
+                        if closed_window_start <= t < prev_window_end
+                    )
+                    logger.debug(f'ts={ts}: tumbling window [{closed_window_start}, {prev_window_end}) closed, count={closed_window_count}, max={self.max_occurrences}')
+
+                    # The alert timestamp is the first row of the NEW window (ts itself)
+                    if closed_window_count <= self.max_occurrences and (cooldown_until is None or ts > cooldown_until):
+                        logger.debug(f'ALERT fired for {self.alert_name} at {ts} (closed window count={closed_window_count})')
+                        df.loc[(entity_id, ts), self.alert_name] = True
+                        last_alert_ts = ts
+
+                        if is_first_cycle and first_alert_in_this_run is None:
+                            first_alert_in_this_run = ts
+                            logger.info(f'First alert in this run detected at {ts}')
+
+                        cooldown_until = window_end + self.cool_down_period if self.cooldown else window_end
+                        logger.debug(f'Tumbling: cooldown_until={cooldown_until}')
+
+                    prev_window_end = window_end
+
+            # Determine what true-condition timestamps remain in the window at end of cycle
+            # (used by next cycle to seed the window)
+            final_prev_window_end = None   # tumbling only: persist for cross-cycle boundary detection
+            if len(entity_cond) > 0:
+                last_ts = entity_cond.index[-1]
+                if self.window_type == 'Sliding':
+                    cutoff = last_ts - self.T
+                    remaining_true_ts = [t for t in all_true_ts if t > cutoff]
+                else:
+                    freq = f'{int(self.time_window)}{freq_map.get(self.window_time_unit, "min")}'
+                    window_start = pd.Timestamp(last_ts).floor(freq)
+                    window_end = window_start + self.T
+                    remaining_true_ts = [t for t in all_true_ts if window_start <= t < window_end]
+                    # prev_window_end after all rows processed is the window boundary of the last row
+                    final_prev_window_end = prev_window_end if prev_window_end is not None else window_end
+            else:
+                remaining_true_ts = []
+
+            # Check if the last row in this cycle had an alert
+            last_ts_had_alert = False
+            if len(entity_cond) > 0:
+                last_ts_in_cycle = entity_cond.index[-1]
+                try:
+                    last_status = df.loc[(entity_id, last_ts_in_cycle), self.alert_name]
+                    last_status = last_status.iloc[-1] if isinstance(last_status, pd.Series) else last_status
+                    last_ts_had_alert = bool(last_status) if not pd.isna(last_status) else False
+                except KeyError:
+                    last_ts_had_alert = False
+
+            if is_first_cycle:
+                first_alert_in_this_run = first_alert_in_this_run if pd.notna(first_alert_in_this_run) else first_alert_from_previous_run
+
+            # earliest_data_ts: persist until the window has matured at least once
+            # (i.e. until cooldown_until is set, meaning an alert has fired).
+            # Once maturity has been reached, None is fine — all future cycles are mature.
+            if cooldown_until is not None:
+                persist_earliest_data_ts = None   # maturity already achieved
+            else:
+                persist_earliest_data_ts = earliest_data_ts
+
+            cache_df.loc[entity_id] = {
+                'last_condition_state': entity_cond.iloc[-1] if len(entity_cond) > 0 else None,
+                'breach_timestamps': remaining_true_ts,
+                'cooldown_until': cooldown_until,
+                'first_alert_time': first_alert_in_this_run if is_first_cycle else (
+                    cache_df.loc[entity_id, 'first_alert_time'] if entity_id in cache_df.index else None),
+                'last_ts_had_alert': last_ts_had_alert if not self.dms.running_with_backtrack else False,
+                'prev_window_end': final_prev_window_end,
+                'earliest_data_ts': persist_earliest_data_ts,
+            }
+        self.cache.store_alert_cache(kpi_function_id, cache_df, self.dms.running_with_backtrack)
+        return df
+
+    def get_input_items(self):
+        items = self.get_expression_items(self.expression)
+        return items
+
+    @classmethod
+    def build_ui(cls):
+        inputs = [
+            UIExpression(name='expression',
+                         description='Condition expression (e.g., df["temp_c"] > 80)'),
+            UISingle(name='max_occurrences', datatype=int,
+                     description='Maximum number of occurrences allowed before an alert fires'),
+            UISingle(name='time_window', datatype=float,
+                     description='Time window duration'),
+            UISingle(
+                name='window_time_unit',
+                datatype=str,
+                description='Time unit for the window duration, default is minutes',
+                values=['Minutes', 'Hours', 'Days']
+            ),
+            UISingle(
+                name='window_type',
+                datatype=str,
+                description='Window type: sliding or tumbling',
+                values=['Sliding', 'Tumbling'],
+            ),
+            UISingle(name='cooldown', datatype=int, required=False,
+                     description='Minimum time between consecutive alert firings'),
+            UISingle(
+                name='cooldown_time_unit',
+                datatype=str,
+                description='Time unit for the cooldown duration, default is minutes',
+                values=['Minutes', 'Hours', 'Days'],
+                required=False
+            ),
+        ]
+        outputs = [
+            UIFunctionOutSingle(name='alert_name', datatype=bool,
+                                description='Alert output')
+        ]
+        return (inputs, outputs)
+
+
+class AlertByCumulativeDuration(BaseEvent):
+    """
+    Fire an alert when the total accumulated time during which a condition is True inside a
+    time window **T** reaches or exceeds a duration threshold **D** (``cumulative_duration >= D``).
+
+    The function tracks *intervals* of consecutive True rows instead of counting rows.  A True
+    interval starts at the first True row of a run and ends at the first non-True row that follows
+    (a False row closes the interval at its own timestamp; a NaN row closes it at the last True row).
+    A run that is still True is an *open* interval and is evaluated up to the current timestamp
+    (Sliding) or clipped at the window end (Tumbling).
+
+    Window types
+    ------------
+    Tumbling:
+        Fixed, clock aligned windows ``[floor(ts, T), floor(ts, T) + T)``.  A window is evaluated once the
+        first row with ``ts >= window_end`` arrives.  The alert timestamp is ``window_end``.  Intervals that
+        span a boundary are clipped; the open portion continues in the next window.
+    Sliding:
+        At every row the window ``(ts - T, ts]`` is evaluated.  The alert timestamp is ``ts``.
+
+    Cooldown
+    --------
+    After an alert fires, further alerts are suppressed while ``alert_ts <= cooldown_until`` where
+    ``cooldown_until = alert_ts + cooldown``.  A cooldown of ``0`` disables the cooldown.
+
+    D and T share ``time_unit``; both must be whole numbers with ``0 <= D <= T`` and ``T > 0``.
+
+    State (true intervals, interval in progress, window start, cooldown ...) is persisted per entity in the
+    alert cache so that runs which start in one pipeline batch can be completed in a later one.
+    """
+
+    _TIME_UNITS = {'minutes': 'minutes', 'hours': 'hours', 'days': 'days'}
+    _FLOOR_FREQ = {'minutes': 'min', 'hours': 'h', 'days': 'D'}
+    _WINDOW_TYPES = {'tumbling': 'Tumbling', 'sliding': 'Sliding'}
+    DEFAULT_COOLDOWN = 0
+
+    # Cache columns (one row per entity)
+    _COL_INTERVALS = 'true_intervals'              # flat list [start1, end1, start2, end2, ...]
+    _COL_IN_PROGRESS = 'interval_in_progress'
+    _COL_WINDOW_START = 'current_window_start'
+    _COL_COOLDOWN = 'cooldown_until'
+    _COL_FIRST_ALERT = 'first_alert_in_cycle'
+    _COL_LAST_TRUE = 'last_true_ts'
+    _COL_LAST_TS = 'last_processed_ts'
+    _COL_LAST_ALERT = 'last_alert_ts'
+    _CACHE_COLUMNS = [_COL_INTERVALS, _COL_IN_PROGRESS, _COL_WINDOW_START, _COL_COOLDOWN, _COL_FIRST_ALERT,
+                      _COL_LAST_TRUE, _COL_LAST_TS, _COL_LAST_ALERT]
+
+    def __init__(self, expression, duration_threshold, time_window, time_unit, window_type, alert_name,
+                 cooldown=DEFAULT_COOLDOWN, cooldown_unit='minutes', **kwargs):
+        self.expression = expression
+        self.duration_threshold = self._validate_whole_number('duration_threshold', duration_threshold)
+        self.time_window = self._validate_whole_number('time_window', time_window)
+        self.time_unit = time_unit
+        self.window_type = window_type
+        self.alert_name = alert_name
+        self.cooldown = self.DEFAULT_COOLDOWN if cooldown is None else cooldown
+        self.cooldown_unit = cooldown_unit
+
+        unit = (time_unit or 'minutes').lower()
+        if unit not in self._TIME_UNITS:
+            raise ValueError(f"AlertByCumulativeDuration: time_unit must be one of Minutes, Hours, Days; got '{time_unit}'")
+        self._unit = unit
+
+        wtype = (window_type or 'Sliding').lower()
+        if wtype not in self._WINDOW_TYPES:
+            raise ValueError(f"AlertByCumulativeDuration: window_type must be Sliding or Tumbling; got '{window_type}'")
+        self._window_type = self._WINDOW_TYPES[wtype]
+
+        if self.time_window <= 0:
+            raise ValueError('AlertByCumulativeDuration: time_window (T) must be greater than zero')
+        if self.duration_threshold < 0:
+            raise ValueError('AlertByCumulativeDuration: duration_threshold (D) must not be negative')
+        if self.duration_threshold > self.time_window:
+            raise ValueError(f'AlertByCumulativeDuration: duration_threshold (D={self.duration_threshold}) '
+                             f'must not exceed time_window (T={self.time_window})')
+
+        cd_unit = (cooldown_unit or 'minutes').lower()
+        if cd_unit not in self._TIME_UNITS:
+            raise ValueError(
+                f"AlertByCumulativeDuration: cooldown_unit must be one of minutes, hours, days; got '{cooldown_unit}'")
+        if isinstance(self.cooldown, bool) or not isinstance(self.cooldown, (int, float, np.integer, np.floating)) \
+                or self.cooldown < 0:
+            raise ValueError('AlertByCumulativeDuration: cooldown must be a non-negative number')
+
+        self._D = dt.timedelta(**{unit: self.duration_threshold})
+        self._T = dt.timedelta(**{unit: self.time_window})
+        self._cooldown_td = dt.timedelta(**{cd_unit: self.cooldown})
+        self._floor_freq = f'{self.time_window}{self._FLOOR_FREQ[unit]}'
+        self.cache = None
+        super().__init__()
+
+    # ------------------------------------------------------------------ #
+    #  Helpers                                                             #
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _validate_whole_number(name, value):
+        if isinstance(value, bool) or value is None:
+            raise ValueError(f'AlertByCumulativeDuration: {name} must be a whole number; got {value!r}')
+        try:
+            as_float = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f'AlertByCumulativeDuration: {name} must be a whole number; got {value!r}')
+        if not as_float.is_integer():
+            raise ValueError(f'AlertByCumulativeDuration: {name} must be a whole number; got {value!r}')
+        return int(as_float)
+
+    @staticmethod
+    def _to_ts(value):
+        """Convert a cached value to pd.Timestamp or None."""
+        if value is None:
+            return None
+        try:
+            if pd.isna(value):
+                return None
+        except (TypeError, ValueError):
+            pass
+        return pd.Timestamp(value)
+
+    @staticmethod
+    def _overlap(start, end, win_start, win_end):
+        """Length of the intersection of [start, end] with [win_start, win_end] (never negative)."""
+        overlap = min(end, win_end) - max(start, win_start)
+        return overlap if overlap > dt.timedelta(0) else dt.timedelta(0)
+
+    def _cumulative_duration(self, intervals, in_progress, win_start, win_end):
+        """Sum of the overlaps of all closed intervals and the open interval with the window."""
+        total = dt.timedelta(0)
+        for start, end in intervals:
+            total += self._overlap(start, end, win_start, win_end)
+        if in_progress is not None:
+            total += self._overlap(in_progress, win_end, win_start, win_end)
+        return total
+
+    def _cooldown_until_after(self, alert_ts):
+        return alert_ts + self._cooldown_td if self._cooldown_td > dt.timedelta(0) else None
+
+    @staticmethod
+    def _fresh_state():
+        return {
+            'intervals': [], 'in_progress': None, 'window_start': None, 'cooldown_until': None,
+            'first_alert': None, 'last_true': None, 'last_ts': None, 'last_alert': None,
+        }
+
+    # ------------------------------------------------------------------ #
+    #  Cache (de)serialisation                                             #
+    # ------------------------------------------------------------------ #
+
+    def _state_from_cache_row(self, row):
+        flat = row.get(self._COL_INTERVALS)
+        flat = [] if flat is None or (isinstance(flat, float) and np.isnan(flat)) else list(flat)
+        stamps = [self._to_ts(x) for x in flat]
+        return {
+            'intervals': list(zip(stamps[0::2], stamps[1::2])),
+            'in_progress': self._to_ts(row.get(self._COL_IN_PROGRESS)),
+            'window_start': self._to_ts(row.get(self._COL_WINDOW_START)),
+            'cooldown_until': self._to_ts(row.get(self._COL_COOLDOWN)),
+            'first_alert': self._to_ts(row.get(self._COL_FIRST_ALERT)),
+            'last_true': self._to_ts(row.get(self._COL_LAST_TRUE)),
+            'last_ts': self._to_ts(row.get(self._COL_LAST_TS)),
+            'last_alert': self._to_ts(row.get(self._COL_LAST_ALERT)),
+        }
+
+    def _cache_row_from_state(self, state):
+        flat = [ts for interval in state['intervals'] for ts in interval]
+        return {
+            self._COL_INTERVALS: flat,
+            self._COL_IN_PROGRESS: state['in_progress'],
+            self._COL_WINDOW_START: state['window_start'],
+            self._COL_COOLDOWN: state['cooldown_until'],
+            self._COL_FIRST_ALERT: state['first_alert'],
+            self._COL_LAST_TRUE: state['last_true'],
+            self._COL_LAST_TS: state['last_ts'],
+            self._COL_LAST_ALERT: state['last_alert'],
+        }
+
+    # ------------------------------------------------------------------ #
+    #  Per-entity state machine                                            #
+    # ------------------------------------------------------------------ #
+
+    def _process_entity(self, entity_cond, entity_nan, state):
+        """
+        Walk the rows of one entity in ascending timestamp order.
+
+        Returns ``(alert_timestamps, state)``.
+        """
+        intervals = list(state['intervals'])
+        in_progress = state['in_progress']
+        window_start = state['window_start']
+        cooldown_until = state['cooldown_until']
+        last_true = state['last_true']
+        last_ts = state['last_ts']
+        alerts = []
+        zero = dt.timedelta(0)
+
+        def fire(alert_ts):
+            nonlocal cooldown_until
+            alerts.append(alert_ts)
+            cooldown_until = self._cooldown_until_after(alert_ts)
+
+        for ts in entity_cond.index:
+            ts = pd.Timestamp(ts)
+            # Rows that were already processed in a previous batch (overlapping batch boundary) are skipped
+            if last_ts is not None and ts <= last_ts:
+                continue
+
+            if self._window_type == 'Tumbling':
+                if window_start is None:
+                    window_start = ts.floor(self._floor_freq)
+                # Close every window that ended at or before ts, in chronological order
+                while ts >= window_start + self._T:
+                    window_end = window_start + self._T
+                    if self._D > zero and not intervals and in_progress is None:
+                        # Nothing can accumulate in the skipped (empty) windows; jump to the window of ts
+                        window_start = ts.floor(self._floor_freq)
+                        break
+                    duration = self._cumulative_duration(intervals, in_progress, window_start, window_end)
+                    if duration >= self._D and (cooldown_until is None or window_end > cooldown_until):
+                        fire(window_end)
+                    # Discard intervals of the closed window; an open interval continues in the next window
+                    intervals = [iv for iv in intervals if iv[1] > window_end]
+                    if in_progress is not None and in_progress < window_end:
+                        in_progress = window_end
+                    window_start = window_end
+
+            # Update interval tracking
+            if entity_nan.loc[ts]:
+                # NaN breaks a run: the open interval ends at the last True row before the NaN
+                if in_progress is not None:
+                    end = max(in_progress, last_true) if last_true is not None else in_progress
+                    if end > in_progress:
+                        intervals.append((in_progress, end))
+                    in_progress = None
+            elif entity_cond.loc[ts]:
+                if in_progress is None:
+                    in_progress = ts
+                last_true = ts
+            elif in_progress is not None:
+                if ts > in_progress:
+                    intervals.append((in_progress, ts))
+                in_progress = None
+
+            if self._window_type == 'Sliding':
+                cutoff = ts - self._T
+                intervals = [iv for iv in intervals if iv[1] > cutoff]
+                duration = self._cumulative_duration(intervals, in_progress, cutoff, ts)
+                if duration >= self._D and (cooldown_until is None or ts > cooldown_until):
+                    fire(ts)
+
+            last_ts = ts
+
+        # Trim state that can no longer influence a future evaluation
+        if last_ts is not None:
+            horizon = window_start if self._window_type == 'Tumbling' else last_ts - self._T
+            intervals = [iv for iv in intervals if iv[1] > horizon]
+
+        state = dict(state)
+        state.update({
+            'intervals': intervals, 'in_progress': in_progress,
+            'window_start': window_start if self._window_type == 'Tumbling' else None,
+            'cooldown_until': cooldown_until, 'last_true': last_true, 'last_ts': last_ts,
+        })
+        if alerts:
+            state['last_alert'] = alerts[-1]
+        return alerts, state
+
+    # ------------------------------------------------------------------ #
+    #  execute                                                             #
+    # ------------------------------------------------------------------ #
+
+    def execute(self, df):
+        """
+        Evaluate the expression, track True intervals per entity and write ``True`` into
+        ``df[alert_name]`` wherever ``cumulative_duration >= D``.  Tumbling alerts are written at the
+        window end; if no row exists at that timestamp a synthetic row is added.
+        """
+        self.cache = dbtables.DBDataCache(self.dms.tenant_id, self.dms.entity_type_id, self.dms.schema,
+                                          self.dms.db_connection, self.dms.db_type)
+        df = df.copy()
+        df[self.alert_name] = None
+
+        try:
+            cond = eval(self.expression)
+        except Exception as exc:
+            raise ValueError(f'AlertByCumulativeDuration: expression evaluation failed - {exc}') from exc
+        nan_mask = cond.isna()
+        cond = cond.where(~nan_mask, False).astype(bool)
+        # A comparison against a missing input yields False, not NaN. Such rows are still "NaN rows":
+        # they end the open interval at the last True row instead of at the NaN row itself.
+        input_items = [item for item in self.get_input_items() if item in df.columns]
+        if input_items:
+            nan_mask = nan_mask | (~cond & df[input_items].isna().any(axis=1))
+
+        kpi_function_id = self.dms.data_items.get(self.alert_name).get('kpiFunctionDto').get('kpiFunctionId')
+        if not kpi_function_id:
+            raise ValueError(f'No KPI_FUNCTION_ID found for alert {self.alert_name}. Cannot persist alert state.')
+        if not self.dms.running_with_backtrack:
+            self.cache.delete_backtrack_cache(kpi_function_id)
+        cache_data = self.cache.retrieve_alert_cache(kpi_function_id, self.dms.running_with_backtrack)
+
+        is_first_cycle = False
+        if hasattr(self.dms, 'cycle_id') and self.dms.cycle_id is not None and self.dms.running_with_backtrack:
+            is_first_cycle = (self.dms.cycle_id == 1)
+
+        # Previously persisted state of every entity (entities not in this batch are kept untouched)
+        cached_states = {}
+        if cache_data is not None:
+            for entity_id, row in cache_data.to_dict(orient='index').items():
+                cached_states[entity_id] = self._state_from_cache_row(row)
+
+        new_states = dict(cached_states)
+        alert_events = {}
+
+        for entity_id in df.index.get_level_values('id').unique():
+            entity_cond = cond.loc[entity_id]
+            if len(entity_cond) == 0:
+                continue
+            entity_nan = nan_mask.loc[entity_id]
+            # One value per timestamp (keep last), chronological order
+            entity_cond = entity_cond[~entity_cond.index.duplicated(keep='last')].sort_index()
+            entity_nan = entity_nan[~entity_nan.index.duplicated(keep='last')].sort_index()
+
+            previous = cached_states.get(entity_id)
+            state = self._fresh_state()
+            first_alert_from_previous_run = None
+            if previous is not None:
+                if is_first_cycle:
+                    # Backtrack cycle 1 re-derives the state; only the previous first alert seeds the cooldown
+                    first_alert_from_previous_run = previous['first_alert']
+                    if first_alert_from_previous_run is not None:
+                        state['cooldown_until'] = self._cooldown_until_after(first_alert_from_previous_run)
+                else:
+                    state = previous
+
+            carried_alert = None
+            if (not self.dms.running_with_backtrack and state['last_alert'] is not None
+                    and state['last_alert'] >= pd.Timestamp(entity_cond.index[0])):
+                # An alert already stored for a timestamp inside this batch must stay True, otherwise the
+                # stale-alert handling would resolve it
+                carried_alert = state['last_alert']
+
+            alerts, state = self._process_entity(entity_cond, entity_nan, state)
+            if is_first_cycle:
+                state['first_alert'] = alerts[0] if alerts else first_alert_from_previous_run
+            new_states[entity_id] = state
+
+            all_alerts = alerts
+            if carried_alert is not None:
+                all_alerts.append(carried_alert)
+            if all_alerts:
+                alert_events[entity_id] = sorted(all_alerts)
+
+        df = self._write_alerts(df, alert_events)
+
+        cache_df = pd.DataFrame.from_dict(
+            {eid: self._cache_row_from_state(st) for eid, st in new_states.items()},
+            orient='index', columns=self._CACHE_COLUMNS)
+        self.cache.store_alert_cache(kpi_function_id, cache_df, self.dms.running_with_backtrack)
+        return df
+
+    def _write_alerts(self, df, alert_events):
+        """Set the alert column to True at existing rows and append synthetic rows where none exists."""
+        synthetic = []
+        for entity_id, timestamps in alert_events.items():
+            for ts in timestamps:
+                if (entity_id, ts) in df.index:
+                    df.loc[(entity_id, ts), self.alert_name] = True
+                else:
+                    synthetic.append((entity_id, ts))
+        if synthetic:
+            ts_name = df.index.names[1]
+            synthetic_df = pd.DataFrame(
+                {col: (True if col == self.alert_name else None) for col in df.columns},
+                index=pd.MultiIndex.from_tuples(synthetic, names=['id', ts_name]))
+            df = pd.concat([df, synthetic_df], sort=False)
+        return df
+
+    def get_input_items(self):
+        return self.get_expression_items(self.expression)
+
+    @classmethod
+    def build_ui(cls):
+        inputs = [
+            UIExpression(name='expression',
+                         description='Condition expression (e.g., df["temp_c"] > 80)'),
+            UISingle(name='duration_threshold', datatype=int,
+                     description='Duration D (whole number, in time unit). Alert fires when the accumulated '
+                                 'duration of the condition within the window is >= D. Must not exceed the window'),
+            UISingle(name='time_window', datatype=int,
+                     description='Time window T (whole number, in time unit)'),
+            UISingle(name='time_unit', datatype=str,
+                     description='Time unit for both D and T, default is minutes',
+                     values=['Minutes', 'Hours', 'Days']),
+            UISingle(name='window_type', datatype=str,
+                     description='Window type: sliding or tumbling',
+                     values=['Tumbling', 'Sliding']),
+            UISingle(name='cooldown', datatype=int, required=False,
+                     description='Minimum time between consecutive alert firings, 0 disables cooldown'),
+            UISingle(name='cooldown_unit', datatype=str, required=False,
+                     description='Time unit for the cooldown, default is minutes',
+                     values=['Minutes', 'Hours', 'Days']),
+        ]
+        outputs = [
+            UIFunctionOutSingle(name='alert_name', datatype=bool, description='Output of alert function')
+        ]
+        return (inputs, outputs)
+
+
 class AlertExpressionWithFilterExt(AlertExpressionWithFilter):
     """
     Create alerts that are triggered when data values the expression is True
@@ -2390,6 +3131,419 @@ class SustainedConditionAlert(BaseEvent):
         ]
         return (inputs, outputs)
 
+class PercentageBasedAlert(BaseEvent):
+    """
+    Fire an alert when the percentage of valid samples satisfying a boolean
+    expression inside a time window of size **time** is greater than or equal to **percentage**.
+
+    Qualification uses exact arithmetic (``breach_count * 100 >= percentage * total_count``).
+    Samples whose expression inputs are null/NaN are invalid and excluded from
+    both numerator and denominator.  All valid samples sharing a timestamp are
+    added before a single evaluation is performed for that timestamp.
+
+    Sliding window
+        Window is ``(ts - time, ts]``.  An alert is only emitted once the window is
+        complete (``ts - first_sample_time >= time``).  Alert timestamp = ``ts``.
+    Tumbling window
+        Windows are ``[floor(ts, time), floor(ts, time) + time)``.  A window is finalized
+        when a later sample or the batch-end watermark reaches ``window_end``.
+        Empty windows are not evaluated.  Alert timestamp = ``window_end``.
+
+    Cooldown: ``cooldown_until = alert_ts + cooldown``; an alert is suppressed
+    while ``ts <= cooldown_until``.  Cooldown starts only when an alert fires.
+
+    Samples with a timestamp ``<= last_evaluation_time`` (replays / late data) or
+    older than the current tumbling window are dropped and logged.
+
+    State is persisted to ``KPI_DATA_CACHE`` between pipeline batches.
+    """
+
+    # Cache columns (also used as keys of the per-entity state dict)
+    _F_WINDOW_TS     = 'window_sample_ts'
+    _F_WINDOW_FLAGS  = 'window_sample_breach'
+    _F_BREACH        = 'breach_count'
+    _F_TOTAL         = 'total_count'
+    _F_FIRST_SAMPLE  = 'first_sample_time'
+    _F_COOLDOWN      = 'cooldown_until'
+    _F_LAST_ALERT    = 'last_alert_time'
+    _F_LAST_EVAL     = 'last_evaluation_time'
+    _F_WIN_START     = 'current_window_start'
+    _F_WIN_END       = 'current_window_end'
+    _F_FIRST_ALERT   = 'first_alert_time'
+    _STATE_FIELDS = [_F_WINDOW_TS, _F_WINDOW_FLAGS, _F_BREACH, _F_TOTAL, _F_FIRST_SAMPLE, _F_COOLDOWN,
+                     _F_LAST_ALERT, _F_LAST_EVAL, _F_WIN_START, _F_WIN_END, _F_FIRST_ALERT]
+
+    _VALID_UNITS = ('minutes', 'hours', 'days')
+
+    def __init__(self, expression, percentage, time, time_unit='Minutes', window_type='Sliding', cooldown=0,
+                 cooldown_unit='minutes', severity=2, status='New', Create_Alert_In_Manage=False,
+                 alert_name='percentage_based_alert', **kwargs):
+
+        self.expression = expression
+        self.percentage = percentage
+        self.time = time
+        self.time_unit = (time_unit or 'minutes').lower()
+        self.window_type = (window_type or 'Sliding').capitalize()
+        self.cooldown = cooldown or 0
+        self.cooldown_unit = (cooldown_unit or 'minutes').lower()
+        self.severity = severity
+        self.status = status
+        self.Create_Alert_In_Manage = Create_Alert_In_Manage
+        self.alert_name = alert_name
+
+        if percentage is None or not 0 <= percentage <= 100:
+            raise ValueError(f'PercentageBasedAlert: percentage must be between 0 and 100 inclusive, got {percentage}')
+        if time is None or time <= 0:
+            raise ValueError(f'PercentageBasedAlert: time must be greater than zero, got {time}')
+        if self.cooldown < 0:
+            raise ValueError(f'PercentageBasedAlert: cooldown must be non-negative, got {cooldown}')
+        if self.window_type not in ('Sliding', 'Tumbling'):
+            raise ValueError(f'PercentageBasedAlert: window_type must be Sliding or Tumbling, got {window_type}')
+        if self.time_unit not in self._VALID_UNITS or self.cooldown_unit not in self._VALID_UNITS:
+            raise ValueError(f'PercentageBasedAlert: time units must be one of {self._VALID_UNITS}')
+
+        self._percentage_dec = Decimal(str(percentage))
+        self.time_delta = pd.Timedelta(**{self.time_unit: time})
+        self.cooldown_timedelta = pd.Timedelta(**{self.cooldown_unit: self.cooldown})
+        self._floor_freq = f'{int(self.time_delta.total_seconds())}s'
+
+        self.cache = None
+        super().__init__()
+
+    # ------------------------------------------------------------------ #
+    #  execute                                                             #
+    # ------------------------------------------------------------------ #
+
+    def execute(self, df, start_ts=None, end_ts=None, entities=None):
+        logger.info('PercentageBasedAlert.execute started for KPI %s', self.alert_name)
+
+        kpi_function_id = self.dms.data_items.get(self.alert_name).get('kpiFunctionDto').get('kpiFunctionId')
+        if not kpi_function_id:
+            raise ValueError(f'No kpiFunctionId found for alert {self.alert_name}. Cannot persist state.')
+
+        self.cache = dbtables.DBDataCache(self.dms.tenant_id, self.dms.entity_type_id, self.dms.schema,
+                                          self.dms.db_connection, self.dms.db_type)
+        if not self.dms.running_with_backtrack:
+            self.cache.delete_backtrack_cache(kpi_function_id)
+
+        cache_df = self.cache.retrieve_alert_cache(kpi_function_id, self.dms.running_with_backtrack)
+        is_first_cycle = self._is_first_backtrack_cycle()
+
+        df = df.copy()
+        df[self.alert_name] = None
+
+        groups = self._build_sample_groups(df)
+        global_watermark = self._watermark(end_ts)
+
+        states = {}
+        if cache_df is not None and not cache_df.empty:
+            for entity_id in cache_df.index:
+                states[entity_id] = self._load_entity_state(cache_df, entity_id, is_first_cycle)
+        for entity_id in groups:
+            if entity_id not in states:
+                states[entity_id] = self._blank_state()
+
+        for entity_id, state in states.items():
+            entity_groups = groups.get(entity_id, [])
+            if not entity_groups and self.window_type == 'Sliding':
+                continue  # sliding windows are only evaluated when data arrives
+
+            watermark = global_watermark
+            if entity_groups:
+                last_ts = entity_groups[-1][0]
+                watermark = last_ts if watermark is None else max(watermark, last_ts)
+
+            alerts = []
+            if self.window_type == 'Sliding':
+                self._process_sliding(entity_id, state, entity_groups, alerts)
+            else:
+                self._process_tumbling(entity_id, state, entity_groups, watermark, alerts)
+
+            if is_first_cycle:
+                candidates = [t for t in (state[self._F_FIRST_ALERT], alerts[0] if alerts else None) if t is not None]
+                state[self._F_FIRST_ALERT] = min(candidates) if candidates else None
+
+            if alerts:
+                logger.info('PercentageBasedAlert: entity=%s alerts at %s', entity_id, alerts)
+                df = self._apply_alerts(df, entity_id, alerts)
+
+        if states:
+            out = pd.DataFrame.from_dict(states, orient='index', columns=self._STATE_FIELDS)
+            self.cache.store_alert_cache(kpi_function_id, out, self.dms.running_with_backtrack)
+
+        logger.info('PercentageBasedAlert.execute finished for KPI %s', self.alert_name)
+        return df
+
+    # ------------------------------------------------------------------ #
+    #  Sample preparation                                                  #
+    # ------------------------------------------------------------------ #
+
+    def _build_sample_groups(self, df):
+        """
+        Evaluate the expression and return ``{entity_id: [(ts, breaches, total), ...]}``
+        in ascending timestamp order.  Invalid samples are excluded.
+        """
+        if df.empty:
+            return {}
+
+        try:
+            result = eval(self.expression)  # noqa: S307
+        except Exception as exc:
+            raise ValueError(f'PercentageBasedAlert: expression evaluation failed — {exc}') from exc
+        if not isinstance(result, pd.Series):
+            result = pd.Series(result, index=df.index)
+
+        valid = result.notna().to_numpy()
+        items = [i for i in self.get_expression_items(self.expression) if i in df.columns]
+        if items:
+            valid = valid & df[items].notna().all(axis=1).to_numpy()
+        breach = result.where(valid, False).astype(bool).to_numpy().astype(int)
+
+        frame = pd.DataFrame({
+            'id': df.index.get_level_values(0),
+            'ts': df.index.get_level_values(1),
+            'breach': breach,
+        })[valid]
+        if frame.empty:
+            return {}
+
+        agg = frame.groupby(['id', 'ts'])['breach'].agg(['sum', 'count']).reset_index()
+        groups = {}
+        for entity_id, sub in agg.groupby('id', sort=False):
+            groups[entity_id] = list(zip(sub['ts'], sub['sum'].astype(int), sub['count'].astype(int)))
+        return groups
+
+    def _watermark(self, end_ts):
+        raw = getattr(self.dms, 'launch_date', None)
+        if raw is None or callable(raw):
+            return None
+        watermark = pd.Timestamp(raw)
+        if end_ts is not None:
+            watermark = min(watermark, pd.Timestamp(end_ts))
+        return watermark
+
+    # ------------------------------------------------------------------ #
+    #  Window processing                                                   #
+    # ------------------------------------------------------------------ #
+
+    def _process_sliding(self, entity_id, state, groups, alerts):
+        ts_list = state[self._F_WINDOW_TS]
+        flags = state[self._F_WINDOW_FLAGS]
+
+        for ts, breaches, total in groups:
+            last_eval = state[self._F_LAST_EVAL]
+            if last_eval is not None and ts <= last_eval:
+                logger.warning('PercentageBasedAlert: entity=%s dropped late/replayed samples at %s '
+                               '(last evaluation %s)', entity_id, ts, last_eval)
+                continue
+
+            # Remove expired samples: timestamp <= ts - time
+            expired = bisect.bisect_right(ts_list, ts - self.time_delta)
+            if expired:
+                state[self._F_BREACH] -= sum(flags[:expired])
+                state[self._F_TOTAL] -= expired
+                del ts_list[:expired]
+                del flags[:expired]
+
+            ts_list.extend([ts] * total)
+            flags.extend([1] * breaches + [0] * (total - breaches))
+            state[self._F_BREACH] += breaches
+            state[self._F_TOTAL] += total
+            if state[self._F_FIRST_SAMPLE] is None:
+                state[self._F_FIRST_SAMPLE] = ts
+            state[self._F_LAST_EVAL] = ts
+
+            window_complete = (ts - state[self._F_FIRST_SAMPLE]) >= self.time_delta
+            if (window_complete
+                    and self._qualifies(state[self._F_BREACH], state[self._F_TOTAL])
+                    and not self._cooldown_active(state, ts)):
+                self._fire(state, ts, alerts)
+
+    def _process_tumbling(self, entity_id, state, groups, watermark, alerts):
+        for ts, breaches, total in groups:
+            last_eval = state[self._F_LAST_EVAL]
+            window_start = state[self._F_WIN_START]
+            if (last_eval is not None and ts <= last_eval) or (window_start is not None and ts < window_start):
+                logger.warning('PercentageBasedAlert: entity=%s dropped late/replayed samples at %s', entity_id, ts)
+                continue
+
+            if state[self._F_WIN_END] is None:
+                self._open_window(state, ts)
+            elif ts >= state[self._F_WIN_END]:
+                self._close_window(state, alerts)
+                self._open_window(state, ts)
+
+            state[self._F_BREACH] += breaches
+            state[self._F_TOTAL] += total
+            if state[self._F_FIRST_SAMPLE] is None:
+                state[self._F_FIRST_SAMPLE] = ts
+            state[self._F_LAST_EVAL] = ts
+
+        # Finalize every window that the batch-end watermark has reached, in chronological order
+        if watermark is not None:
+            while state[self._F_WIN_END] is not None and state[self._F_WIN_END] <= watermark:
+                self._close_window(state, alerts)
+                window_start = state[self._F_WIN_END]
+                window_end = window_start + self.time_delta
+                if window_end <= watermark:
+                    # window is empty here, so skip directly to the one containing the watermark
+                    window_start = watermark.floor(self._floor_freq)
+                    window_end = window_start + self.time_delta
+                state[self._F_WIN_START] = window_start
+                state[self._F_WIN_END] = window_end
+
+    def _open_window(self, state, ts):
+        window_start = ts.floor(self._floor_freq)
+        state[self._F_WIN_START] = window_start
+        state[self._F_WIN_END] = window_start + self.time_delta
+
+    def _close_window(self, state, alerts):
+        """Evaluate the current tumbling window (if it has valid samples) and clear its counters."""
+        window_end = state[self._F_WIN_END]
+        if (state[self._F_TOTAL] > 0
+                and self._qualifies(state[self._F_BREACH], state[self._F_TOTAL])
+                and not self._cooldown_active(state, window_end)):
+            self._fire(state, window_end, alerts)
+        state[self._F_BREACH] = 0
+        state[self._F_TOTAL] = 0
+
+    # ------------------------------------------------------------------ #
+    #  Alert helpers                                                       #
+    # ------------------------------------------------------------------ #
+
+    def _qualifies(self, breach_count, total_count):
+        """``breach_count * 100 >= percentage * total_count`` evaluated without float rounding."""
+        return total_count > 0 and Decimal(int(breach_count)) * 100 >= self._percentage_dec * int(total_count)
+
+    @staticmethod
+    def _cooldown_active(state, ts):
+        cooldown_until = state[PercentageBasedAlert._F_COOLDOWN]
+        return cooldown_until is not None and ts <= cooldown_until
+
+    def _fire(self, state, alert_ts, alerts):
+        alerts.append(alert_ts)
+        state[self._F_LAST_ALERT] = alert_ts
+        state[self._F_COOLDOWN] = alert_ts + self.cooldown_timedelta
+
+    def _apply_alerts(self, df, entity_id, alert_ts):
+        """Mark existing rows and add synthetic rows (e.g. tumbling window ends) for the alert timestamps."""
+        ids = df.index.get_level_values(0)
+        timestamps = df.index.get_level_values(1)
+        entity_mask = np.asarray(ids == entity_id)
+        df.loc[entity_mask & np.asarray(timestamps.isin(alert_ts)), self.alert_name] = True
+
+        existing = set(timestamps[entity_mask])
+        new_ts = sorted(t for t in set(alert_ts) if t not in existing)
+        if new_ts:
+            ts_col = df.index.names[1]
+            synthetic_idx = pd.MultiIndex.from_arrays([[entity_id] * len(new_ts), new_ts],
+                                                      names=[df.index.names[0], ts_col])
+            synthetic_df = pd.DataFrame({col: (True if col == self.alert_name else None) for col in df.columns},
+                                        index=synthetic_idx)
+            df = pd.concat([df, synthetic_df], sort=False)
+        return df
+
+    # ------------------------------------------------------------------ #
+    #  Cache management                                                    #
+    # ------------------------------------------------------------------ #
+
+    def _blank_state(self):
+        state = {field: None for field in self._STATE_FIELDS}
+        state[self._F_WINDOW_TS] = []
+        state[self._F_WINDOW_FLAGS] = []
+        state[self._F_BREACH] = 0
+        state[self._F_TOTAL] = 0
+        return state
+
+    @staticmethod
+    def _to_timestamp(value):
+        return pd.Timestamp(value) if value is not None and pd.notna(value) else None
+
+    @staticmethod
+    def _to_list(value):
+        if value is None or (isinstance(value, float) and np.isnan(value)):
+            return []
+        return value.tolist() if isinstance(value, np.ndarray) else list(value)
+
+    def _load_entity_state(self, cache_df, entity_id, is_first_cycle):
+        """
+        Normal mode: restore the full window/alert state.
+        Backtrack first cycle: window state is re-derived from scratch; only
+        ``first_alert_time`` is loaded to seed the cooldown.
+        """
+        state = self._blank_state()
+        row = cache_df.loc[entity_id]
+        first_alert = self._to_timestamp(row.get(self._F_FIRST_ALERT))
+        state[self._F_FIRST_ALERT] = first_alert
+
+        if is_first_cycle:
+            if first_alert is not None:
+                state[self._F_COOLDOWN] = first_alert + self.cooldown_timedelta
+                logger.info('Backtrack first cycle: entity=%s first_alert=%s cooldown_until=%s',
+                            entity_id, first_alert, state[self._F_COOLDOWN])
+            return state
+
+        state[self._F_WINDOW_TS] = [pd.Timestamp(t) for t in self._to_list(row.get(self._F_WINDOW_TS))]
+        state[self._F_WINDOW_FLAGS] = [int(f) for f in self._to_list(row.get(self._F_WINDOW_FLAGS))]
+        for field in (self._F_FIRST_SAMPLE, self._F_COOLDOWN, self._F_LAST_ALERT, self._F_LAST_EVAL,
+                      self._F_WIN_START, self._F_WIN_END):
+            state[field] = self._to_timestamp(row.get(field))
+
+        if self.window_type == 'Sliding':
+            state[self._F_BREACH] = int(sum(state[self._F_WINDOW_FLAGS]))
+            state[self._F_TOTAL] = len(state[self._F_WINDOW_FLAGS])
+        else:
+            for field in (self._F_BREACH, self._F_TOTAL):
+                value = row.get(field)
+                state[field] = int(value) if value is not None and pd.notna(value) else 0
+        return state
+
+    def _is_first_backtrack_cycle(self) -> bool:
+        """Return ``True`` only on the first cycle of a backtrack run."""
+        return bool(self.dms.running_with_backtrack and getattr(self.dms, 'cycle_id', None) is not None
+                    and self.dms.cycle_id == 1)
+
+    # ------------------------------------------------------------------ #
+    #  UI metadata                                                         #
+    # ------------------------------------------------------------------ #
+
+    def get_input_items(self):
+        return self.get_expression_items(self.expression)
+
+    @classmethod
+    def build_ui(cls):
+        inputs = [
+            UIExpression(name='expression',
+                         description="Boolean pandas expression. Example: df['noise_level'] > 60"),
+            UISingle(name='percentage', datatype=float, required=True,
+                     description='Required breach percentage (0-100). Alert qualifies when actual percentage >= this value'),
+            UISingle(name='time', datatype=float, required=True,
+                     description='Size of the evaluation time window (unit set by time_unit)'),
+            UISingle(name='time_unit', datatype=str, required=True,
+                     description='Time unit for time, default is Minutes', values=['Minutes', 'Hours', 'Days']),
+            UISingle(name='window_type', datatype=str, required=False,
+                     description='Window type: Sliding (default) or Tumbling', values=['Sliding', 'Tumbling']),
+            UISingle(name='cooldown', datatype=float, required=False,
+                     description='Minimum interval between consecutive alert firings. 0 disables cooldown'),
+            UISingle(name='cooldown_unit', datatype=str, required=False,
+                     description='Time unit for the cooldown, default is minutes',
+                     values=['minutes', 'hours', 'days']),
+            UISingle(name='severity', datatype=int, required=False,
+                     description='Alert severity: 1 = High, 2 = Medium, 3 = Low', values=[1, 2, 3]),
+            UISingle(name='status', datatype=str, required=False,
+                     description='Initial alert status when the alert fires',
+                     values=['New', 'Acknowledged', 'Resolved']),
+            UISingle(name='Create_Alert_In_Manage', datatype=bool, required=False,
+                     description='When True, forward the fired alert to IBM Maximo Manage'),
+        ]
+        outputs = [
+            UIFunctionOutSingle(name='alert_name', datatype=bool,
+                                description='Alert output column — True where the percentage-based alert fires')
+        ]
+        return (inputs, outputs)
+
+
+
 class DeleteInputData(BasePreload):
     """
     Delete data from time series input table for entity type
@@ -3144,50 +4298,6 @@ class RandomDiscreteNumeric(BaseTransformer):
         return (inputs, outputs)
 
 
-class SaveCosDataFrame(BaseTransformer):
-    """
-    Serialize dataframe to COS
-    """
-
-    def __init__(self, filename=None, columns=None, output_item=None):
-
-        super().__init__()
-        if filename is None:
-            self.filename = 'job_output_df'
-        else:
-            self.filename = filename
-
-        self.columns = columns
-
-        if output_item is None:
-            self.output_item = 'save_df_result'
-        else:
-            self.output_item = output_item
-
-    def execute(self, df):
-
-        if self.columns is not None:
-            sf = df[self.columns]
-        else:
-            sf = df
-        db = self.get_db()
-        bucket = self.get_bucket_name()
-        db.cos_save(persisted_object=sf, filename=self.filename, bucket=bucket, binary=True)
-        df[self.output_item] = True
-        return df
-
-    @classmethod
-    def build_ui(cls):
-        # define arguments that behave as function inputs
-        inputs = []
-        inputs.append(UISingle(name='filename', datatype=str))
-        inputs.append(UIMultiItem(name='columns'))
-        # define arguments that behave as function outputs
-        outputs = []
-        outputs.append(UIFunctionOutSingle(name='output_item', datatype=str, description='Result of save operation'))
-
-        return (inputs, outputs)
-
 
 class SCDLookup(BaseSCDLookup):
     """
@@ -3472,7 +4582,6 @@ IoTEntityFilter = EntityFilter
 IoTIfThenElse = IfThenElse
 IoTPackageInfo = PackageInfo
 IoTRaiseError = RaiseError
-IoTSaveCosDataFrame = SaveCosDataFrame
 IoTSleep = Sleep
 IoTTraceConstants = TraceConstants
 
@@ -3593,69 +4702,6 @@ class IoTCalcSettings(BaseMetadataProvider):
         return (inputs, outputs)
 
 
-class IoTCosFunction(BaseTransformer):
-    """
-    Execute a serialized function retrieved from cloud object storage.
-    Function returns a single output.
-
-    Function is replaced by PythonFunction
-
-    """
-
-    is_deprecated = True
-
-    def __init__(self, function_name, input_items, output_item=None, parameters=None):
-
-        warnings.warn('IoTCosFunction is deprecated. Use PythonFunction.', DeprecationWarning)
-
-        # the function name may be passed as a function object or function name (string)
-        # if a string is provided, it is assumed that the function object has already been serialized to COS
-        # if a function onbject is supplied, it will be serialized to cos
-        self.input_items = input_items
-        if output_item is None:
-            self.output_item = 'output_item'
-        else:
-            self.output_item = output_item
-        super().__init__()
-        # get the cos bucket
-        # if function object, serialize and get name
-        self.function_name = function_name
-        # The function called during execution accepts a single dictionary as input
-        # add all instance variables to the parameters dict in case the function needs them
-        if parameters is None:
-            parameters = {}
-        parameters = {**parameters, **self.__dict__}
-        self.parameters = parameters
-
-    def execute(self, df):
-        db = self.get_db()
-        bucket = self.get_bucket_name()
-        # first test execution could include a fnction object
-        # serialize it
-        if callable(self.function_name):
-            db.cos_save(persisted_object=self.function_name, filename=self.function_name.__name__, bucket=bucket,
-                        binary=True)
-            self.function_name = self.function_name.__name__
-        # retrieve
-        function = db.cos_load(filename=self.function_name, bucket=bucket, binary=True)
-        # execute
-        df = df.copy()
-        rf = function(df, self.parameters)
-        # rf will contain the orginal columns along with a single new output column.
-        return rf
-
-    @classmethod
-    def build_ui(cls):
-        # define arguments that behave as function inputs
-        inputs = []
-        inputs.append(UIMultiItem('input_items'))
-        inputs.append(UISingle(name='function_name', datatype=float,
-                               description='Name of function object. Function object must be serialized to COS before you can use it'))
-        inputs.append(UISingle(name='parameters', datatype=dict, required=False,
-                               description='Parameters required by the function are provides as json.'))
-        # define arguments that behave as function outputs
-        outputs = []
-        outputs.append(UIFunctionOutSingle('output_item'))
 
 
 # All of below functions are moved from calc.py file in Analytics Service.
